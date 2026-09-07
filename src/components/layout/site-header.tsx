@@ -18,6 +18,7 @@ const routeLabels: Record<string, { parent?: string; label: string }> = {
   "/": { label: "Dashboard" },
   "/wallet": { label: "Wallet" },
   "/wallet/generator": { parent: "Wallet", label: "Mnemonic Generator" },
+  "/wallet/mnemonic-generator-v2": { parent: "Wallet", label: "Mnemonic Generator V2" },
 }
 
 export function SiteHeader() {

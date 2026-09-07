@@ -68,6 +68,10 @@ const data = {
             title: "Mnemonic Generator",
             url: "/wallet/mnemonic-generator",
           },
+          {
+            title: "Mnemonic Generator V2",
+            url: "/wallet/mnemonic-generator-v2",
+          },
         ],
       },
       // {
