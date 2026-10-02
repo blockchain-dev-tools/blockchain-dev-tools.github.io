@@ -9,7 +9,7 @@
  *   ① 词表语言只决定切分/查表,CJK 逐字、其他按词+小写;输出助记词始终为英文
  *   ② 最多 16 个命中词;索引固定 u16 大端 2 字节拼接成变长字节流(无填充)
  *   ③ 密钥为空时 final = keccak256(keccak256(熵字节)),非空再拼 keccak256(密钥 UTF-8)
- *   ④ 种子由英文助记词 + passphrase 推出 → 5 链派生
+ *   ④ 种子由英文助记词 + passphrase 推出 → 5 链派生(每链 ACCOUNT_COUNT 个账户)
  */
 
 import * as bip39 from '@scure/bip39';
@@ -171,21 +171,21 @@ function pathToString(components: number[]): string {
   }).join('/');
 }
 
-export interface ChainPaths {
-  eth: number[];
-  sol: number[];
-  btc: number[];
-  tron: number[];
-  sui: number[];
-}
+export type ChainKey = 'eth' | 'sol' | 'btc' | 'tron' | 'sui';
 
-export const PATHS: ChainPaths = {
-  eth:  parsePath("m/44'/60'/0'/0/0"),
-  sol:  parsePath("m/44'/501'/0'/0'"),
-  btc:  parsePath("m/84'/0'/0'/0/0"),
-  tron: parsePath("m/44'/195'/0'/0/0"),
-  sui:  parsePath("m/44'/784'/0'/0'/0'"),
-};
+/** 每条链派生的账户数量(账户索引 0 .. ACCOUNT_COUNT-1) */
+export const ACCOUNT_COUNT = 5;
+
+/** 账户索引 index 对应的链派生路径(ETH/BTC/TRON 为非硬化地址索引;SOL/SUI 为全硬化账户索引) */
+export function chainPath(chain: ChainKey, index: number): number[] {
+  switch (chain) {
+    case 'eth':  return parsePath(`m/44'/60'/0'/0/${index}`);
+    case 'btc':  return parsePath(`m/84'/0'/0'/0/${index}`);
+    case 'tron': return parsePath(`m/44'/195'/0'/0/${index}`);
+    case 'sol':  return parsePath(`m/44'/501'/${index}'/0'`);
+    case 'sui':  return parsePath(`m/44'/784'/${index}'/0'/0'`);
+  }
+}
 
 
 /** BIP-32(secp256k1)派生私钥 — ETH/BTC/TRON */
@@ -286,6 +286,8 @@ function suiAddressFromPubKey(pubKey: Uint8Array): string {
 export interface ChainAccountInfo {
   path: string;
   address: string;
+  /** 账户私钥:0x + 32 字节十六进制 */
+  privateKey: string;
 }
 
 export interface EnigmaResult {
@@ -298,17 +300,18 @@ export interface EnigmaResult {
   mnemonic: string;      // 24 词英文助记词(与设备一致)
   mnemonicZh: string;    // 简体中文展示版(同一熵重编码)
   accounts: {
-    eth: ChainAccountInfo;
-    sol: ChainAccountInfo;
-    btc: ChainAccountInfo;
-    tron: ChainAccountInfo;
-    sui: ChainAccountInfo;
+    eth: ChainAccountInfo[];
+    sol: ChainAccountInfo[];
+    btc: ChainAccountInfo[];
+    tron: ChainAccountInfo[];
+    sui: ChainAccountInfo[];
   };
 }
 
 /**
  * 谜语 → 确定性钱包。
- * 与 iron-vault Rust `enigma.rs` generate() + Flutter 侧 5 链派生一致。
+ * 与 iron-vault Rust `enigma.rs` generate() + Flutter 侧 5 链派生一致;
+ * 每条链按账户索引 0..ACCOUNT_COUNT-1 派生出 ACCOUNT_COUNT 个地址。
  */
 export async function enigmaGenerate(
   text: string,
@@ -328,11 +331,46 @@ export async function enigmaGenerate(
   // 种子始终由英文助记词推导
   const seed = await bip39.mnemonicToSeed(mnemonic, passphrase);
 
-  const ethPriv = deriveSecp256k1PrivateKey(seed, PATHS.eth);
-  const btcPriv = deriveSecp256k1PrivateKey(seed, PATHS.btc);
-  const tronPriv = deriveSecp256k1PrivateKey(seed, PATHS.tron);
-  const solPriv = deriveSlip10Ed25519PrivateKey(seed, PATHS.sol);
-  const suiPriv = deriveSlip10Ed25519PrivateKey(seed, PATHS.sui);
+  const accounts: EnigmaResult['accounts'] = { eth: [], sol: [], btc: [], tron: [], sui: [] };
+  for (let i = 0; i < ACCOUNT_COUNT; i++) {
+    const ethPath = chainPath('eth', i);
+    const solPath = chainPath('sol', i);
+    const btcPath = chainPath('btc', i);
+    const tronPath = chainPath('tron', i);
+    const suiPath = chainPath('sui', i);
+
+    const ethPriv = deriveSecp256k1PrivateKey(seed, ethPath);
+    const solPriv = deriveSlip10Ed25519PrivateKey(seed, solPath);
+    const btcPriv = deriveSecp256k1PrivateKey(seed, btcPath);
+    const tronPriv = deriveSecp256k1PrivateKey(seed, tronPath);
+    const suiPriv = deriveSlip10Ed25519PrivateKey(seed, suiPath);
+
+    accounts.eth.push({
+      path: pathToString(ethPath),
+      address: ethAddressFromPrivKey(ethPriv),
+      privateKey: '0x' + bytesToHex(ethPriv),
+    });
+    accounts.sol.push({
+      path: pathToString(solPath),
+      address: solanaAddressFromPrivKey(solPriv),
+      privateKey: '0x' + bytesToHex(solPriv),
+    });
+    accounts.btc.push({
+      path: pathToString(btcPath),
+      address: btcP2wpkhAddressFromPrivKey(btcPriv),
+      privateKey: '0x' + bytesToHex(btcPriv),
+    });
+    accounts.tron.push({
+      path: pathToString(tronPath),
+      address: tronAddressFromPrivKey(tronPriv),
+      privateKey: '0x' + bytesToHex(tronPriv),
+    });
+    accounts.sui.push({
+      path: pathToString(suiPath),
+      address: suiAddressFromPubKey(ed25519.getPublicKey(suiPriv)),
+      privateKey: '0x' + bytesToHex(suiPriv),
+    });
+  }
 
   return {
     lang,
@@ -343,12 +381,6 @@ export async function enigmaGenerate(
     passphraseProvided: passphrase !== '',
     mnemonic,
     mnemonicZh,
-    accounts: {
-      eth: { path: pathToString(PATHS.eth), address: ethAddressFromPrivKey(ethPriv) },
-      sol: { path: pathToString(PATHS.sol), address: solanaAddressFromPrivKey(solPriv) },
-      btc: { path: pathToString(PATHS.btc), address: btcP2wpkhAddressFromPrivKey(btcPriv) },
-      tron: { path: pathToString(PATHS.tron), address: tronAddressFromPrivKey(tronPriv) },
-      sui: { path: pathToString(PATHS.sui), address: suiAddressFromPubKey(ed25519.getPublicKey(suiPriv)) },
-    },
+    accounts,
   };
 }
