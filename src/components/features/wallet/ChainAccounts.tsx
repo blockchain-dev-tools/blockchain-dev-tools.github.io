@@ -37,6 +37,7 @@ export function ChainAccounts({
               <div className="divide-y">
                 {chainAccounts.map((account, index) => {
                   const key = `${chain}-${index}`;
+                  const privCopyKey = `${key}-priv`;
                   const revealed = !!revealedKeys[key];
                   return (
                     <div key={key} className="p-3 space-y-2">
@@ -84,7 +85,24 @@ export function ChainAccounts({
                       {revealed && (
                         <div className="flex flex-col sm:flex-row gap-3 rounded-md bg-background/60 px-3 py-2">
                           <div className="flex-1 space-y-1 min-w-0">
-                            <span className="text-xs text-muted-foreground">Private Key</span>
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-xs text-muted-foreground">
+                                Private Key · {account.privateKeyLabel}
+                              </span>
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                className="h-7 px-2 text-xs gap-1"
+                                onClick={() => onCopy(privCopyKey, account.privateKey)}
+                              >
+                                {copiedKey === privCopyKey ? (
+                                  <Check className="size-3.5 text-green-600" />
+                                ) : (
+                                  <Copy className="size-3.5" />
+                                )}
+                                {copiedKey === privCopyKey ? 'Copied' : 'Copy key'}
+                              </Button>
+                            </div>
                             <p className="font-mono text-xs break-all text-destructive">
                               {account.privateKey}
                             </p>

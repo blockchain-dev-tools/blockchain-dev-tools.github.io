@@ -2,9 +2,9 @@ import type { Metadata } from 'next';
 import MnemonicGeneratorV2 from '@/components/features/wallet/MnemonicGeneratorV2';
 
 export const metadata: Metadata = {
-  title: 'Mnemonic Generator V2 — Enigma (谜语) Deterministic Wallet',
+  title: 'Secret Phrase (Enigma) Wallet Generator — Open Ledger D-019',
   description:
-    'Derive a deterministic 24-word English BIP-39 mnemonic and 5-chain addresses from a riddle text — byte-compatible with the Iron Vault hardware wallet.',
+    'Derive a deterministic 24-word English BIP-39 mnemonic and 5-chain addresses from a riddle text — byte-compatible with the Open Ledger hardware/mobile app (D-019).',
 };
 
 export default function Page() {

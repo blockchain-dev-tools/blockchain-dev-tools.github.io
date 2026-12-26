@@ -65,12 +65,8 @@ const data = {
         isActive: true,
         items: [
           {
-            title: "Mnemonic Generator",
+            title: "Secret Phrase (Enigma)",
             url: "/wallet/mnemonic-generator",
-          },
-          {
-            title: "Mnemonic Generator V2",
-            url: "/wallet/mnemonic-generator-v2",
           },
         ],
       },

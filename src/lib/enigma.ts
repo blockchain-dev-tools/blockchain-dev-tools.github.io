@@ -1,15 +1,26 @@
 /**
- * Enigma 确定性助记词派生 — iron-vault 算法的 web 字节级等价移植。
+ * Enigma (Secret Phrase) deterministic mnemonic & multi-chain wallet derivation.
  *
- * 权威源: Rust `crates/iron-vault-biz/src/enigma.rs`(设备真源)+ TS 参考/测试向量
- * `packages/crypto/src/tests/riddle.test.ts`。确定性钱包的任何字节偏差都会静默产生
- * 不同钱包 —— 各步骤函数的溯源注释(对应哪个权威函数)用于保证同步,勿随意改动。
+ * Byte-compatible TypeScript implementation of the Open Ledger hardware/mobile
+ * truth source: `repos/open-ledger-app/crates/open-ledger-biz/src/enigma.rs`
+ * and private-key export encoding (`export.rs`, ADR-011 §3).
  *
- * 算法不变式(代码表面不可见,勿改):
- *   ① 词表语言只决定切分/查表,CJK 逐字、其他按词+小写;输出助记词始终为英文
- *   ② 最多 16 个命中词;索引固定 u16 大端 2 字节拼接成变长字节流(无填充)
- *   ③ 密钥为空时 final = keccak256(keccak256(熵字节)),非空再拼 keccak256(密钥 UTF-8)
- *   ④ 种子由英文助记词 + passphrase 推出 → 5 链派生(每链 ACCOUNT_COUNT 个账户)
+ * Frozen protocol contract (D-019 — DO NOT fork or tune parameters in-place):
+ *   1. Wordlist language governs tokenization & lookup only (CJK: per non-whitespace
+ *      Unicode scalar; non-CJK: split by whitespace + lowercase). Output mnemonic is
+ *      ALWAYS 24-word English BIP-39.
+ *   2. Input riddle is truncated to `MAX_ENIGMA_CAP = 1024` Unicode scalar characters.
+ *      Up to `MAX_INDICES = 1024` matched tokens contribute to entropy.
+ *   3. Each matched wordlist index (0–2047) is encoded as fixed 2-byte big-endian u16
+ *      and concatenated directly (variable byte length, no zero padding).
+ *   4. Final 32-byte entropy:
+ *        - empty secret:     keccak256(keccak256(entropyBytes))
+ *        - non-empty secret: keccak256(keccak256(entropyBytes) || keccak256(utf8(secret)))
+ *   5. Seed is derived from the English 24-word mnemonic + optional BIP-39 passphrase,
+ *      then mapped to 5 chains × ACCOUNT_COUNT accounts.
+ *
+ * Security: pure client-side offline computation. Never log riddle, salt, entropy,
+ * mnemonic, seed, or private keys.
  */
 
 import * as bip39 from '@scure/bip39';
@@ -29,57 +40,84 @@ import { sha512, sha256 } from '@noble/hashes/sha2.js';
 import { ripemd160 } from '@noble/hashes/legacy.js';
 import { keccak_256 } from '@noble/hashes/sha3.js';
 import { blake2b } from '@noble/hashes/blake2.js';
-import { bytesToHex } from '@noble/hashes/utils.js';
+import { bytesToHex, concatBytes, hexToBytes } from '@noble/hashes/utils.js';
 import { secp256k1 } from '@noble/curves/secp256k1.js';
 import { ed25519 } from '@noble/curves/ed25519.js';
 import { base58, bech32 } from '@scure/base';
 import { HDKey } from '@scure/bip32';
 
 export type Bip39Language =
-  | 'en' | 'zh-Hans' | 'zh-Hant'
-  | 'cs' | 'fr' | 'it' | 'ja' | 'ko' | 'pt' | 'es';
+  | 'en'
+  | 'zh-Hans'
+  | 'zh-Hant'
+  | 'cs'
+  | 'fr'
+  | 'it'
+  | 'ja'
+  | 'ko'
+  | 'pt'
+  | 'es';
 
-/** 与 iron-vault `packages/crypto/src/mnemonic.ts` 的 BIP39_WORDLISTS 一致 */
+/** All 10 BIP-39 wordlists matching `open-ledger-biz/src/mnemonic.rs`. */
 export const BIP39_WORDLISTS: Record<Bip39Language, string[]> = {
-  en: EN, 'zh-Hans': ZH_SIMP, 'zh-Hant': ZH_TRAD,
-  cs: CS, fr: FR, it: IT, ja: JA, ko: KO, pt: PT, es: ES,
+  en: EN,
+  'zh-Hans': ZH_SIMP,
+  'zh-Hant': ZH_TRAD,
+  cs: CS,
+  fr: FR,
+  it: IT,
+  ja: JA,
+  ko: KO,
+  pt: PT,
+  es: ES,
 };
 
 export const BIP39_LANGUAGE_LABELS: Record<Bip39Language, string> = {
-  en: 'English', 'zh-Hans': '简体中文', 'zh-Hant': '繁體中文',
-  ja: '日本語', ko: '한국어', fr: 'Français', es: 'Español',
-  it: 'Italiano', cs: 'Čeština', pt: 'Português',
+  en: 'English',
+  'zh-Hans': '简体中文',
+  'zh-Hant': '繁體中文',
+  ja: '日本語',
+  ko: '한국어',
+  fr: 'Français',
+  es: 'Español',
+  it: 'Italiano',
+  cs: 'Čeština',
+  pt: 'Português',
 };
 
+/** Bytes per wordlist index (u16 big-endian; BIP-39 indices 0–2047 fit in 11 bits). */
+export const BYTES_PER_WORD = 2;
+/** Maximum matched wordlist indices participating in entropy (frozen by D-019). */
+export const MAX_INDICES = 1024;
+/** Maximum riddle Unicode characters considered before tokenization (frozen by D-019). */
+export const MAX_ENIGMA_CAP = 1024;
 
-/** 每个词表索引编码的字节数(u16 大端;BIP-39 索引 0–2047 天然装入) */
-const BYTES_PER_WORD = 2;
-/** 最多参与熵的命中词数(安全上限) */
-const MAX_INDICES = 16;
-/** 谜语文本长度上限(字符数),超出部分截断忽略 */
-const MAX_ENIGMA_CAP = 1024;
-
-// CJK 语言按「字」切分谜语,其他语言按「词」切分
+// CJK languages tokenize per non-whitespace character; others tokenize by whitespace + lowercase.
 const CJK_LANGS = new Set<Bip39Language>(['zh-Hans', 'zh-Hant', 'ja']);
 
-// 词表缓存:word → index(O(1) 查找)
+// Cached O(1) word -> index lookup per wordlist.
 const _wordIndexCache = new Map<Bip39Language, Map<string, number>>();
 function getWordIndex(lang: Bip39Language): Map<string, number> {
-  if (!_wordIndexCache.has(lang)) {
-    _wordIndexCache.set(lang, new Map(BIP39_WORDLISTS[lang].map((w, i) => [w, i])));
+  let cache = _wordIndexCache.get(lang);
+  if (!cache) {
+    cache = new Map(BIP39_WORDLISTS[lang].map((w, i) => [w, i]));
+    _wordIndexCache.set(lang, cache);
   }
-  return _wordIndexCache.get(lang)!;
+  return cache;
 }
 
-/** 按词表语言切分谜语文本(CJK 逐字;其他按空白切分并小写) */
+/** Tokenize riddle text according to wordlist language (mirrors Rust `enigma::tokenize`). */
 export function tokenize(text: string, lang: Bip39Language): string[] {
   if (CJK_LANGS.has(lang)) {
-    return Array.from(text).filter(c => c.trim() !== '');
+    return Array.from(text).filter((c) => c.trim() !== '');
   }
-  return text.toLowerCase().split(/\s+/).filter(w => w.length > 0);
+  return text
+    .split(/\s+/)
+    .filter((w) => w.length > 0)
+    .map((w) => w.toLowerCase());
 }
 
-/** 步骤 1:谜语文本 → 命中的词数组(截断 + 切分 + 只保留词表命中,最多 MAX_INDICES) */
+/** Step 1: riddle text -> matched wordlist tokens (mirrors Rust `enigma::match_tokens`). */
 export function matchTokens(text: string, lang: Bip39Language): string[] {
   const truncated = Array.from(text).slice(0, MAX_ENIGMA_CAP).join('');
   const wordIndex = getWordIndex(lang);
@@ -91,7 +129,12 @@ export function matchTokens(text: string, lang: Bip39Language): string[] {
   return matched;
 }
 
-/** 步骤 2:词数组 → u16 索引数组(查词表,最多 MAX_INDICES) */
+/** Count matched wordlist tokens for UI feedback (mirrors Rust `enigma::match_count`). */
+export function matchCount(text: string, lang: Bip39Language): number {
+  return matchTokens(text, lang).length;
+}
+
+/** Step 2: tokens -> u16 wordlist indices (mirrors Rust `enigma::tokens_to_indices`). */
 export function tokensToIndices(tokens: string[], lang: Bip39Language): number[] {
   const wordIndex = getWordIndex(lang);
   const indices: number[] = [];
@@ -103,7 +146,7 @@ export function tokensToIndices(tokens: string[], lang: Bip39Language): number[]
   return indices;
 }
 
-/** 步骤 3:u16 索引数组 → 字节序列(每词 2 字节大端,按顺序拼接,长度随词数变化) */
+/** Step 3: u16 indices -> big-endian byte sequence (mirrors Rust `enigma::indices_to_bytes`). */
 export function indicesToBytes(indices: number[]): Uint8Array {
   const count = Math.min(indices.length, MAX_INDICES);
   const bytes = new Uint8Array(count * BYTES_PER_WORD);
@@ -114,7 +157,7 @@ export function indicesToBytes(indices: number[]): Uint8Array {
   return bytes;
 }
 
-/** 步骤 4:32 字节熵块 + 密钥 → 最终 32 字节熵(keccak;空盐省略盐哈希) */
+/** Step 4: entropy bytes + secret -> 32-byte final entropy (mirrors Rust `enigma::finalize_entropy`). */
 export function finalizeEntropy(entropyBytes: Uint8Array, salt: string): Uint8Array {
   const entropyHash = keccak_256(entropyBytes);
   if (salt === '') {
@@ -127,7 +170,7 @@ export function finalizeEntropy(entropyBytes: Uint8Array, salt: string): Uint8Ar
   return keccak_256(combined);
 }
 
-/** 与 Rust enigma.rs `derive_entropy` 一致:matchTokens → tokensToIndices → indicesToBytes → finalizeEntropy */
+/** Full entropy pipeline (mirrors Rust `enigma::derive_entropy`). */
 export function deriveEntropy(text: string, lang: Bip39Language, salt: string): Uint8Array {
   const tokens = matchTokens(text, lang);
   const indices = tokensToIndices(tokens, lang);
@@ -135,28 +178,44 @@ export function deriveEntropy(text: string, lang: Bip39Language, salt: string): 
   return finalizeEntropy(bytes, salt);
 }
 
+/** Hex-encoded 32-byte entropy (mirrors Rust `enigma::entropy_hex`). */
+export function entropyHex(text: string, lang: Bip39Language, salt: string): string {
+  return bytesToHex(deriveEntropy(text, lang, salt));
+}
 
-/** 熵 → 指定语言 24 词助记词 */
+/** 32-byte entropy -> 24-word mnemonic in target BIP-39 language. */
 export function entropyToMnemonic(entropy: Uint8Array, lang: Bip39Language = 'en'): string {
   return bip39.entropyToMnemonic(entropy, BIP39_WORDLISTS[lang]);
 }
 
-/** 助记词 → 熵(需按助记词本身语言解码) */
+/** 64-char entropy hex -> 24-word mnemonic in target language (mirrors Rust `enigma::mnemonic_from_entropy`). */
+export function mnemonicFromEntropy(hex: string, lang: Bip39Language): string {
+  const bytes = hexToBytes(hex);
+  if (bytes.length !== 32) {
+    throw new Error('Entropy must be exactly 32 bytes (64 hex chars).');
+  }
+  return entropyToMnemonic(bytes, lang);
+}
+
+/** Mnemonic -> entropy bytes (decoded using its own wordlist). */
 export function mnemonicToEntropy(mnemonic: string, lang: Bip39Language = 'en'): Uint8Array {
   return bip39.mnemonicToEntropy(mnemonic.trim(), BIP39_WORDLISTS[lang]);
 }
 
-/** 同一熵在不同词表间「重编码」展示(熵不变) */
-export function reencodeMnemonic(mnemonic: string, fromLang: Bip39Language, toLang: Bip39Language): string {
+/** Re-encode the same entropy in another BIP-39 wordlist for display only. */
+export function reencodeMnemonic(
+  mnemonic: string,
+  fromLang: Bip39Language,
+  toLang: Bip39Language,
+): string {
   return entropyToMnemonic(mnemonicToEntropy(mnemonic, fromLang), toLang);
 }
-
 
 function parsePath(path: string): number[] {
   return path
     .split('/')
     .slice(1)
-    .map(seg => {
+    .map((seg) => {
       const hardened = seg.endsWith("'");
       const index = parseInt(hardened ? seg.slice(0, -1) : seg, 10);
       return hardened ? (0x80000000 | index) >>> 0 : index;
@@ -164,31 +223,40 @@ function parsePath(path: string): number[] {
 }
 
 function pathToString(components: number[]): string {
-  return 'm/' + components.map(c => {
-    const h = (c & 0x80000000) !== 0;
-    const i = c & 0x7fffffff;
-    return h ? `${i}'` : `${i}`;
-  }).join('/');
+  return (
+    'm/' +
+    components
+      .map((c) => {
+        const h = (c & 0x80000000) !== 0;
+        const i = c & 0x7fffffff;
+        return h ? `${i}'` : `${i}`;
+      })
+      .join('/')
+  );
 }
 
 export type ChainKey = 'eth' | 'sol' | 'btc' | 'tron' | 'sui';
 
-/** 每条链派生的账户数量(账户索引 0 .. ACCOUNT_COUNT-1) */
+/** Number of accounts derived per chain (indices 0 .. ACCOUNT_COUNT-1). */
 export const ACCOUNT_COUNT = 5;
 
-/** 账户索引 index 对应的链派生路径(ETH/BTC/TRON 为非硬化地址索引;SOL/SUI 为全硬化账户索引) */
+/** Default BIP-44 / BIP-84 derivation paths matching Open Ledger device. */
 export function chainPath(chain: ChainKey, index: number): number[] {
   switch (chain) {
-    case 'eth':  return parsePath(`m/44'/60'/0'/0/${index}`);
-    case 'btc':  return parsePath(`m/84'/0'/0'/0/${index}`);
-    case 'tron': return parsePath(`m/44'/195'/0'/0/${index}`);
-    case 'sol':  return parsePath(`m/44'/501'/${index}'/0'`);
-    case 'sui':  return parsePath(`m/44'/784'/${index}'/0'/0'`);
+    case 'eth':
+      return parsePath(`m/44'/60'/0'/0/${index}`);
+    case 'btc':
+      return parsePath(`m/84'/0'/0'/0/${index}`);
+    case 'tron':
+      return parsePath(`m/44'/195'/0'/0/${index}`);
+    case 'sol':
+      return parsePath(`m/44'/501'/${index}'/0'`);
+    case 'sui':
+      return parsePath(`m/44'/784'/${index}'/0'/0'`);
   }
 }
 
-
-/** BIP-32(secp256k1)派生私钥 — ETH/BTC/TRON */
+/** BIP-32 (secp256k1) private key derivation for ETH / BTC / TRON. */
 function deriveSecp256k1PrivateKey(seed: Uint8Array, pathComponents: number[]): Uint8Array {
   const root = HDKey.fromMasterSeed(seed);
   const child = root.derive(pathToString(pathComponents));
@@ -198,11 +266,11 @@ function deriveSecp256k1PrivateKey(seed: Uint8Array, pathComponents: number[]): 
 
 const SLIP10_ED25519_KEY = new TextEncoder().encode('ed25519 seed');
 
-/** SLIP-10 Ed25519 派生私钥 — SOL/SUI(仅支持全硬化路径) */
+/** SLIP-10 Ed25519 private key derivation for SOL / SUI (all-hardened paths only). */
 function deriveSlip10Ed25519PrivateKey(seed: Uint8Array, pathComponents: number[]): Uint8Array {
-  let I = hmac(sha512, SLIP10_ED25519_KEY, seed);
-  let kL = I.slice(0, 32);
-  let kR = I.slice(32);
+  const master = hmac(sha512, SLIP10_ED25519_KEY, seed);
+  let kL = master.slice(0, 32);
+  let kR = master.slice(32);
 
   for (const component of pathComponents) {
     const hardened = (component & 0x80000000) !== 0;
@@ -225,6 +293,13 @@ function deriveSlip10Ed25519PrivateKey(seed: Uint8Array, pathComponents: number[
   return kL;
 }
 
+function sha256d(data: Uint8Array): Uint8Array {
+  return sha256(sha256(data));
+}
+
+function base58check(payload: Uint8Array): string {
+  return base58.encode(concatBytes(payload, sha256d(payload).slice(0, 4)));
+}
 
 function eip55Checksum(address: string): string {
   const hashed = bytesToHex(keccak_256(new TextEncoder().encode(address)));
@@ -234,7 +309,7 @@ function eip55Checksum(address: string): string {
     .join('');
 }
 
-/** ETH:keccak(未压缩公钥[1:]) 取末 20 字节 → EIP-55 校验和地址 */
+/** ETH: keccak256(uncompressedPubKey[1:]) last 20 bytes -> EIP-55 checksum address. */
 function ethAddressFromPrivKey(privKey: Uint8Array): string {
   const pubKey = secp256k1.getPublicKey(privKey, false);
   const hash = keccak_256(pubKey.slice(1));
@@ -242,12 +317,12 @@ function ethAddressFromPrivKey(privKey: Uint8Array): string {
   return '0x' + eip55Checksum(raw);
 }
 
-/** SOL:base58(ed25519 公钥) */
+/** SOL: base58(ed25519 pubkey). */
 function solanaAddressFromPrivKey(privKey: Uint8Array): string {
   return base58.encode(ed25519.getPublicKey(privKey));
 }
 
-/** BTC P2WPKH native SegWit:bech32('bc', [0, ...hash160(压缩公钥)]) */
+/** BTC P2WPKH native SegWit: bech32('bc', [0, ...hash160(compressedPubKey)]). */
 function btcP2wpkhAddressFromPrivKey(privKey: Uint8Array): string {
   const pubKey = secp256k1.getPublicKey(privKey, true);
   const pubKeyHash = ripemd160(sha256(pubKey));
@@ -255,26 +330,14 @@ function btcP2wpkhAddressFromPrivKey(privKey: Uint8Array): string {
   return bech32.encode('bc', [0, ...words]);
 }
 
-/** TRON:0x41 ‖ keccak(未压缩公钥[1:]) 末 20 字节 → base58check */
+/** TRON: 0x41 || keccak256(uncompressedPubKey[1:]) last 20 bytes -> base58check. */
 function tronAddressFromPrivKey(privKey: Uint8Array): string {
   const pubUncompressed = secp256k1.getPublicKey(privKey, false);
-  const pubBytes = pubUncompressed.slice(1);
-  const hash = keccak_256(pubBytes);
-  const last20 = hash.slice(12);
-
-  const addrRaw = new Uint8Array(21);
-  addrRaw[0] = 0x41;
-  addrRaw.set(last20, 1);
-
-  const checksum = sha256(sha256(addrRaw)).slice(0, 4);
-  const full = new Uint8Array(25);
-  full.set(addrRaw);
-  full.set(checksum, 21);
-
-  return base58.encode(full);
+  const hash = keccak_256(pubUncompressed.slice(1));
+  return base58check(concatBytes(new Uint8Array([0x41]), hash.slice(12)));
 }
 
-/** SUI:blake2b-256(0x00 ‖ ed25519 公钥) → "0x{hex}" */
+/** SUI: blake2b-256(0x00 || ed25519 pubkey) -> "0x{hex}". */
 function suiAddressFromPubKey(pubKey: Uint8Array): string {
   const bytes = new Uint8Array(33);
   bytes[0] = 0x00; // Ed25519 scheme flag
@@ -282,12 +345,44 @@ function suiAddressFromPubKey(pubKey: Uint8Array): string {
   return '0x' + bytesToHex(blake2b(bytes, { dkLen: 32 }));
 }
 
+/**
+ * Chain-native wallet-importable private key encoding (matches ADR-011 §3
+ * `open-ledger-biz/src/export.rs`).
+ */
+export function encodePrivateKey(
+  chain: ChainKey,
+  privKey: Uint8Array,
+): { value: string; label: string } {
+  switch (chain) {
+    case 'eth':
+      return { value: '0x' + bytesToHex(privKey), label: '0x hex' };
+    case 'btc':
+      return {
+        value: base58check(concatBytes(new Uint8Array([0x80]), privKey, new Uint8Array([0x01]))),
+        label: 'WIF',
+      };
+    case 'sol':
+      return {
+        value: base58.encode(concatBytes(privKey, ed25519.getPublicKey(privKey))),
+        label: 'base58 · 64B',
+      };
+    case 'tron':
+      return { value: bytesToHex(privKey), label: 'hex' };
+    case 'sui':
+      return {
+        value: bech32.encode('suiprivkey', bech32.toWords(concatBytes(new Uint8Array([0x00]), privKey))),
+        label: 'bech32',
+      };
+  }
+}
 
 export interface ChainAccountInfo {
   path: string;
   address: string;
-  /** 账户私钥:0x + 32 字节十六进制 */
+  /** Wallet-importable private key (ETH 0x hex, BTC WIF, SOL base58 64B, TRON hex, SUI bech32). */
   privateKey: string;
+  /** Short format label for UI display. */
+  privateKeyLabel: string;
 }
 
 export interface EnigmaResult {
@@ -297,8 +392,10 @@ export interface EnigmaResult {
   maxTokens: number;
   saltProvided: boolean;
   passphraseProvided: boolean;
-  mnemonic: string;      // 24 词英文助记词(与设备一致)
-  mnemonicZh: string;    // 简体中文展示版(同一熵重编码)
+  entropyHex: string;
+  mnemonic: string; // 24-word English BIP-39 mnemonic (canonical device output)
+  mnemonicZh: string; // Simplified Chinese display-only encoding of the same entropy
+  mnemonicAlt: string; // Selected wordlist display-only encoding of the same entropy
   accounts: {
     eth: ChainAccountInfo[];
     sol: ChainAccountInfo[];
@@ -309,9 +406,8 @@ export interface EnigmaResult {
 }
 
 /**
- * 谜语 → 确定性钱包。
- * 与 iron-vault Rust `enigma.rs` generate() + Flutter 侧 5 链派生一致;
- * 每条链按账户索引 0..ACCOUNT_COUNT-1 派生出 ACCOUNT_COUNT 个地址。
+ * Riddle + secret -> deterministic 24-word English mnemonic + 5 chains × ACCOUNT_COUNT accounts.
+ * Byte-compatible with `open-ledger-app/crates/open-ledger-biz/src/enigma.rs` (D-019).
  */
 export async function enigmaGenerate(
   text: string,
@@ -319,16 +415,22 @@ export async function enigmaGenerate(
   salt: string,
   passphrase = '',
 ): Promise<EnigmaResult> {
-  if (!text.trim()) {
-    throw new Error('谜语文本不能为空。');
+  if (!text.trim() && salt === '') {
+    throw new Error('Please enter a riddle text or secret key.');
   }
 
-  const finalEntropy = deriveEntropy(text, lang, salt);
-  // 主助记词固定英文(与 Rust enigma.rs generate() 一致)
+  const tokens = matchTokens(text, lang);
+  const indices = tokensToIndices(tokens, lang);
+  const finalEntropy = finalizeEntropy(indicesToBytes(indices), salt);
+  const finalEntropyHex = bytesToHex(finalEntropy);
+
+  // Canonical mnemonic is ALWAYS English (matches Rust `enigma::generate`).
   const mnemonic = entropyToMnemonic(finalEntropy, 'en');
-  // 简体中文展示版(对应 Rust mnemonic_from_entropy)
-  const mnemonicZh = reencodeMnemonic(mnemonic, 'en', 'zh-Hans');
-  // 种子始终由英文助记词推导
+  // Display-only re-encodings of the same 32-byte entropy (matches Rust `enigma::mnemonic_from_entropy`).
+  const mnemonicZh = entropyToMnemonic(finalEntropy, 'zh-Hans');
+  const mnemonicAlt = entropyToMnemonic(finalEntropy, lang);
+
+  // Seed is ALWAYS derived from the English 24-word mnemonic.
   const seed = await bip39.mnemonicToSeed(mnemonic, passphrase);
 
   const accounts: EnigmaResult['accounts'] = { eth: [], sol: [], btc: [], tron: [], sui: [] };
@@ -345,42 +447,55 @@ export async function enigmaGenerate(
     const tronPriv = deriveSecp256k1PrivateKey(seed, tronPath);
     const suiPriv = deriveSlip10Ed25519PrivateKey(seed, suiPath);
 
+    const ethEncoded = encodePrivateKey('eth', ethPriv);
+    const solEncoded = encodePrivateKey('sol', solPriv);
+    const btcEncoded = encodePrivateKey('btc', btcPriv);
+    const tronEncoded = encodePrivateKey('tron', tronPriv);
+    const suiEncoded = encodePrivateKey('sui', suiPriv);
+
     accounts.eth.push({
       path: pathToString(ethPath),
       address: ethAddressFromPrivKey(ethPriv),
-      privateKey: '0x' + bytesToHex(ethPriv),
+      privateKey: ethEncoded.value,
+      privateKeyLabel: ethEncoded.label,
     });
     accounts.sol.push({
       path: pathToString(solPath),
       address: solanaAddressFromPrivKey(solPriv),
-      privateKey: '0x' + bytesToHex(solPriv),
+      privateKey: solEncoded.value,
+      privateKeyLabel: solEncoded.label,
     });
     accounts.btc.push({
       path: pathToString(btcPath),
       address: btcP2wpkhAddressFromPrivKey(btcPriv),
-      privateKey: '0x' + bytesToHex(btcPriv),
+      privateKey: btcEncoded.value,
+      privateKeyLabel: btcEncoded.label,
     });
     accounts.tron.push({
       path: pathToString(tronPath),
       address: tronAddressFromPrivKey(tronPriv),
-      privateKey: '0x' + bytesToHex(tronPriv),
+      privateKey: tronEncoded.value,
+      privateKeyLabel: tronEncoded.label,
     });
     accounts.sui.push({
       path: pathToString(suiPath),
       address: suiAddressFromPubKey(ed25519.getPublicKey(suiPriv)),
-      privateKey: '0x' + bytesToHex(suiPriv),
+      privateKey: suiEncoded.value,
+      privateKeyLabel: suiEncoded.label,
     });
   }
 
   return {
     lang,
     langLabel: BIP39_LANGUAGE_LABELS[lang],
-    matchedTokens: matchTokens(text, lang).length,
+    matchedTokens: tokens.length,
     maxTokens: MAX_INDICES,
     saltProvided: salt !== '',
     passphraseProvided: passphrase !== '',
+    entropyHex: finalEntropyHex,
     mnemonic,
     mnemonicZh,
+    mnemonicAlt,
     accounts,
   };
 }
